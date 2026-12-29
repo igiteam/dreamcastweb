@@ -3,72 +3,40 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Flycast WASM — Dreamcast</title>
+  <title>Flycast WASM — BIOS Check & CHD Loader</title>
   <style>
-    body { font-family: system-ui, sans-serif; background: #0f1115; color: #e6e8ef; margin: 0; padding: 16px; }
-    .wrap { max-width: 1280px; margin: 0 auto; display: grid; gap: 12px; }
-    #game { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; overflow: hidden; }
-    #game canvas { width: 100%; height: 100%; display: block; }
-    pre { background: #161922; border: 1px solid #262b3a; border-radius: 10px;
-          padding: 10px; max-height: 200px; overflow: auto; font-size: 12px; }
+    body { font-family: system-ui, sans-serif; background: #0f1115; color: #e6e8ef; margin: 0; padding: 24px; }
+    .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
+    #dropzone {
+      border: 2px dashed #4b5563; border-radius: 12px; padding: 28px;
+      text-align: center; background: #161922; cursor: pointer;
+    }
+    #dropzone.dragover { border-color: #60a5fa; background: #1b2436; }
+    canvas { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; display: block; }
+    pre {
+      background: #161922; border: 1px solid #262b3a; border-radius: 10px;
+      padding: 12px; max-height: 240px; overflow: auto; font-size: 12px;
+    }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
     .pill { padding: 4px 10px; border-radius: 999px; background: #222736; font-size: 12px; }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    #startbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid #2d3444;
-             background: #1b2130; color: #e6e8ef; cursor: pointer; }
-    button:hover { background: #232b3d; }
-    label.file { display: inline-flex; gap: 6px; align-items: center; }
-    input[type=file] { display: none; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="row">
-      <span class="pill" id="coi-status">COI: checking…</span>
-      <span class="pill" id="status">idle</span>
+      <span class="pill" id="coi-status">COI: checking...</span>
+      <span class="pill" id="bios-status">BIOS: loading...</span>
+      <span class="pill" id="rom-status">CHD: none</span>
     </div>
 
-    <div id="game"></div>
-
-    <div id="startbar">
-      <label class="file">
-        <button type="button" onclick="document.getElementById('bios-boot').click()">Pick dc_boot.bin</button>
-        <input id="bios-boot" type="file" accept=".bin" />
-      </label>
-      <label class="file">
-        <button type="button" onclick="document.getElementById('bios-flash').click()">Pick dc_flash.bin</button>
-        <input id="bios-flash" type="file" accept=".bin" />
-      </label>
-      <label class="file">
-        <button type="button" onclick="document.getElementById('rom').click()">Pick game image</button>
-        <input id="rom" type="file" accept=".chd,.gdi,.cdi,.cue" />
-      </label>
-      <button id="boot" type="button">▶ Boot Dreamcast</button>
+    <div id="dropzone">
+      <strong>Drop a Dreamcast .chd file here</strong> or click to pick one
+      <input type="file" id="file-input" accept=".chd,.gdi,.cdi,.cue" hidden />
     </div>
 
+    <canvas id="canvas" width="1280" height="720"></canvas>
     <pre id="log"></pre>
   </div>
-
-  <!-- EmulatorJS data path: where the EmulatorJS data folder (compressed cores + shaders) lives.
-       For a self-hosted build, put the EmulatorJS data/ folder next to this page and set this to "./data/".
-       If you host the EmulatorJS data on a CDN, use that URL. -->
-  <script>
-    // ---- config the EmulatorJS loader reads BEFORE it loads ----
-    window.EJS_player   = "#game";
-    window.EJS_core     = "flycast";                 // Flycast (Dreamcast) core id
-    window.EJS_pathtodata = "./data/";               // EmulatorJS data/ folder (cores, shaders…)
-    window.EJS_gameName = "Dreamcast";
-    window.EJS_color    = "#60a5fa";
-    window.EJS_backgroundColor = "#0f1115";
-    window.EJS_volume   = 0.8;
-    // BIOS + game are set after the user picks them (below).
-    window.EJS_biosUrl  = "";
-    window.EJS_gameUrl  = "";
-  </script>
-
-  <!-- EmulatorJS loader (self-hosted or CDN). The loader reads EJS_* and
-       loads the flycast core, wiring libretro callbacks (video/audio/input). -->
-  <script src="./data/loader.js"></script>
 
   <script>
     const logEl = document.getElementById("log");
@@ -79,147 +47,102 @@
       logEl.scrollTop = logEl.scrollHeight;
     };
 
-    document.getElementById("coi-status").textContent =
-      `crossOriginIsolated: ${window.crossOriginIsolated}`;
+    const coiEl = document.getElementById("coi-status");
+    coiEl.textContent = `crossOriginIsolated: ${window.crossOriginIsolated}`;
     if (!window.crossOriginIsolated) {
-      log("WARNING: cross-origin isolation is false — SharedArrayBuffer/threading needs COOP/COEP. " +
-          "If hosted on GitHub Pages, the coi-serviceworker.js should have installed.");
+      log("WARNING: Cross-origin isolation is false. Check netlify.toml COOP/COEP headers.");
     }
 
-    const statusEl = document.getElementById("status");
-    const setStatus = (s) => { statusEl.textContent = s; };
+    const biosCache = new Map();
 
-    // ---- track the three inputs ----
-    let biosBootBytes = null, biosFlashBytes = null, romFile = null;
-
-    const readFile = (file) => new Promise((res, rej) => {
-      const r = new FileReader();
-      r.onload = () => res(new Uint8Array(r.result));
-      r.onerror = () => rej(r.error);
-      r.readAsArrayBuffer(file);
-    });
-
-    document.getElementById("bios-boot").addEventListener("change", async (e) => {
-      const f = e.target.files[0]; if (!f) return;
-      biosBootBytes = await readFile(f);
-      log(`dc_boot.bin: ${f.name} (${biosBootBytes.byteLength} bytes)`);
-      updateBootState();
-    });
-    document.getElementById("bios-flash").addEventListener("change", async (e) => {
-      const f = e.target.files[0]; if (!f) return;
-      biosFlashBytes = await readFile(f);
-      log(`dc_flash.bin: ${f.name} (${biosFlashBytes.byteLength} bytes)`);
-      updateBootState();
-    });
-    document.getElementById("rom").addEventListener("change", (e) => {
-      const f = e.target.files[0]; if (!f) return;
-      romFile = f;
-      log(`game: ${f.name} (${f.size} bytes)`);
-      updateBootState();
-    });
-
-    function updateBootState() {
-      const ready = biosBootBytes && biosFlashBytes && romFile;
-      setStatus(ready ? "ready to boot" : "waiting for BIOS + game");
+    async function fetchOptional(path) {
+      const res = await fetch(path, { cache: "no-store" });
+      if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      biosCache.set(path.replace(/^\.\//, ""), buf);
+      return buf.byteLength;
     }
 
-    // ---- Boot: hand the BIOS + game to EmulatorJS, then (re)load the player ----
-    document.getElementById("boot").addEventListener("click", async () => {
-      if (!biosBootBytes || !biosFlashBytes || !romFile) {
-        log("Pick dc_boot.bin, dc_flash.bin and a game image first.");
-        return;
+    function writeToEmscriptenFS(filename, bytes) {
+      const mod = window.Module;
+      if (!mod || !mod.FS) return false;
+      try {
+        mod.FS.mkdirTree("/system/dc");
+        mod.FS.writeFile(`/system/dc/${filename}`, bytes);
+        mod.FS.writeFile(`/${filename}`, bytes);
+        return true;
+      } catch (err) {
+        log(`FS write failed for ${filename}: ${err.message}`);
+        return false;
       }
-      setStatus("booting…");
+    }
 
-      // EmulatorJS fetches BIOS + game from URLs. Make local blob URLs so the
-      // user-supplied files are used (no server hosting needed).
-      const bootBlob  = new Blob([biosBootBytes],  { type: "application/octet-stream" });
-      const flashBlob = new Blob([biosFlashBytes], { type: "application/octet-stream" });
-      // Dreamcast needs both BIOS files. EmulatorJS expects a single biosUrl;
-      // Flycast accepts a zip or a directory. Here we zip the two .bin files
-      // client-side and hand that as the BIOS URL.
-      const zip = await makeZip({ "dc_boot.bin": biosBootBytes, "dc_flash.bin": biosFlashBytes });
-      window.EJS_biosUrl = URL.createObjectURL(zip);
-      window.EJS_gameUrl = URL.createObjectURL(romFile);
+    async function autoLoadBios() {
+      const biosStatus = document.getElementById("bios-status");
+      const targets = ["./dc_boot.bin", "./dc_flash.bin", "./dc_nvmem.bin"];
+      const loaded = [];
 
-      log("BIOS zip + game URL ready — reloading EmulatorJS player…");
+      for (const path of targets) {
+        try {
+          const size = await fetchOptional(path);
+          loaded.push(`${path.slice(2)} (${size}B)`);
+          log(`Fetched ${path} (${size} bytes)`);
+        } catch (err) {
+          if (!path.endsWith("dc_nvmem.bin")) log(`Missing ${path}: ${err.message}`);
+        }
+      }
 
-      // Reload the loader so it picks up the new EJS_biosUrl / EJS_gameUrl.
-      // (EmulatorJS reads them once at load.)
-      location.reload();
+      biosStatus.textContent = loaded.length ? `BIOS: ${loaded.join(", ")}` : "BIOS: failed";
+    }
+
+    async function handleGameFile(file) {
+      if (!file) return;
+      document.getElementById("rom-status").textContent = `CHD: ${file.name} (${(file.size / 1e6).toFixed(1)} MB)`;
+      log(`Staged ${file.name} (${file.size} bytes).`);
+
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (window.Module?.FS) {
+        window.Module.FS.mkdirTree("/roms");
+        window.Module.FS.writeFile(`/roms/${file.name}`, bytes);
+        log(`Wrote /roms/${file.name} to Emscripten FS.`);
+      } else {
+        log("Note: Raw flycast_libretro.js has no frontend harness attached; use EmulatorJS/libretro glue to call core entrypoints.");
+      }
+    }
+
+    const dropzone = document.getElementById("dropzone");
+    const fileInput = document.getElementById("file-input");
+    dropzone.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", (e) => handleGameFile(e.target.files[0]));
+    dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      handleGameFile(e.dataTransfer.files[0]);
     });
 
-    // ---- tiny client-side zip (store, no compression) for the two BIOS files ----
-    async function makeZip(files) {
-      const enc = new TextEncoder();
-      const entries = [];
-      let offset = 0;
-      const central = [];
-      for (const [name, bytes] of Object.entries(files)) {
-        const nameBytes = enc.encode(name);
-        const crc = crc32(bytes);
-        const local = new Uint8Array(30 + nameBytes.length);
-        const dv = new DataView(local.buffer);
-        dv.setUint32(0, 0x04034b50, true);      // local file header
-        dv.setUint16(4, 20, true);              // version
-        dv.setUint16(6, 0, true);               // flags
-        dv.setUint16(8, 0, true);               // method: store
-        dv.setUint16(10, 0, true);              // time
-        dv.setUint16(12, 0, true);              // date
-        dv.setUint32(14, crc, true);
-        dv.setUint32(18, bytes.length, true);   // compressed size
-        dv.setUint32(22, bytes.length, true);   // uncompressed size
-        dv.setUint16(26, nameBytes.length, true);
-        dv.setUint16(28, 0, true);              // extra len
-        local.set(nameBytes, 30);
-        entries.push(local, bytes);
-        const c = new Uint8Array(46 + nameBytes.length);
-        const cdv = new DataView(c.buffer);
-        cdv.setUint32(0, 0x02014b50, true);     // central directory header
-        cdv.setUint16(4, 20, true);
-        cdv.setUint16(6, 20, true);
-        cdv.setUint16(8, 0, true);
-        cdv.setUint16(10, 0, true);
-        cdv.setUint16(12, 0, true);
-        cdv.setUint16(14, 0, true);
-        cdv.setUint32(16, crc, true);
-        cdv.setUint32(20, bytes.length, true);
-        cdv.setUint32(24, bytes.length, true);
-        cdv.setUint16(28, nameBytes.length, true);
-        cdv.setUint16(30, 0, true);
-        cdv.setUint16(32, 0, true);
-        cdv.setUint16(34, 0, true);
-        cdv.setUint16(36, 0, true);
-        cdv.setUint32(38, 0, true);
-        cdv.setUint32(42, offset, true);        // local header offset
-        c.set(nameBytes, 46);
-        central.push(c);
-        offset += local.length + bytes.length;
+    window.Module = {
+      canvas: document.getElementById("canvas"),
+      print: (t) => log(t),
+      printErr: (t) => log(`ERR: ${t}`),
+      onRuntimeInitialized() {
+        log("Emscripten runtime initialized.");
+        for (const [name, bytes] of biosCache.entries()) {
+          if (writeToEmscriptenFS(name, bytes)) log(`Mounted BIOS -> /system/dc/${name}`);
+        }
       }
-      const cdSize = central.reduce((n, c) => n + c.length, 0);
-      const eocd = new Uint8Array(22);
-      const edv = new DataView(eocd.buffer);
-      edv.setUint32(0, 0x06054b50, true);
-      edv.setUint16(4, 0, true);
-      edv.setUint16(6, 0, true);
-      edv.setUint16(8, central.length, true);
-      edv.setUint16(10, central.length, true);
-      edv.setUint32(12, cdSize, true);
-      edv.setUint32(16, offset, true);
-      edv.setUint16(20, 0, true);
-      return new Blob([...entries, ...central, eocd], { type: "application/zip" });
-    }
-    function crc32(bytes) {
-      let c, crc = 0xffffffff;
-      for (let i = 0; i < bytes.length; i++) {
-        c = (crc ^ bytes[i]) & 0xff;
-        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-        crc = (crc >>> 8) ^ c;
-      }
-      return (crc ^ 0xffffffff) >>> 0;
-    }
+    };
 
-    log("EmulatorJS config set — pick BIOS + game, then Boot.");
+    (async () => {
+      await autoLoadBios();
+      const s = document.createElement("script");
+      s.src = "./flycast_libretro.js";
+      s.async = true;
+      s.onload = () => log("Loaded flycast_libretro.js");
+      s.onerror = () => log("flycast_libretro.js not found in build/ (BIOS prefetch test still works).");
+      document.body.appendChild(s);
+    })();
   </script>
 </body>
 </html>
