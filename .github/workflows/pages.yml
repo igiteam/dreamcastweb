@@ -1,4 +1,10 @@
-# Deploys igiteam/dreamcastweb (build/index.html) to https://igiteam.github.io/dreamcastweb/
+# Deploys igiteam/dreamcastweb (build/) to https://igiteam.github.io/dreamcastweb/
+#
+# Dreamcast-in-browser needs cross-origin isolation (SharedArrayBuffer), but
+# GitHub Pages cannot set COOP/COEP response headers. So the build step injects
+# a coi-serviceworker.js that injects the headers client-side (the standard
+# GitHub-Pages workaround). The core files (flycast_libretro.js/.wasm) must be
+# present in build/ before deploy.
 
 name: Pages
 
@@ -46,6 +52,38 @@ jobs:
             exit 1
           }
           touch build/.nojekyll
+
+      - name: Verify Dreamcast core files are present
+        run: |
+          missing=0
+          for f in flycast_libretro.js flycast_libretro.wasm; do
+            if [ ! -f "build/$f" ]; then
+              echo "::error::build/$f not found — download the core from the Flycast WASM release or run build-prod.sh"
+              missing=1
+            fi
+          done
+          exit $missing
+
+      - name: Inject COOP/COEP service worker
+        run: |
+          # GitHub Pages can't set COOP/COEP headers. coi-serviceworker.js
+          # installs a service worker that adds them client-side, then reloads.
+          # Download the standard helper (MIT, gzuidhof/coi-serviceworker).
+          curl -fsSL -o build/coi-serviceworker.js \
+            https://raw.githubusercontent.com/gzuidhof/coi-serviceworker/master/coi-serviceworker.min.js
+          # Register it at the top of index.html (before any other script) if not
+          # already registered. Insert just after <head>.
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("build/index.html")
+          html = p.read_text(encoding="utf-8")
+          tag = '<script src="coi-serviceworker.js"></script>'
+          if "coi-serviceworker" not in html:
+              # insert right after <head> or <head ...>
+              html = re.sub(r"(<head[^>]*>)", r"\1\n    " + tag, html, count=1, flags=re.I)
+              p.write_text(html, encoding="utf-8")
+          print("coi-serviceworker registered in build/index.html")
+          PY
 
       - name: Upload the site
         uses: actions/upload-pages-artifact@v3
