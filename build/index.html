@@ -105,11 +105,10 @@
         window.Module.FS.mkdirTree("/roms");
         window.Module.FS.writeFile(`/roms/${file.name}`, bytes);
         log(`Wrote /roms/${file.name} to Emscripten FS.`);
-        // Boot the core on this ROM
         if (typeof window.flycastBoot === "function") {
           window.flycastBoot(`/roms/${file.name}`);
         } else {
-          log("flycastBoot not ready yet — wait for the harness to initialise, then drop again.");
+          log("Harness not ready yet — wait for 'harness ready' in the log, then drop again.");
         }
       } else {
         log("Note: Raw flycast_libretro.js has no frontend harness attached; use EmulatorJS/libretro glue to call core entrypoints.");
@@ -128,6 +127,7 @@
       handleGameFile(e.dataTransfer.files[0]);
     });
 
+    /* ---- 1) window.Module set BEFORE the core script is appended ---- */
     window.Module = {
       canvas: document.getElementById("canvas"),
       print: (t) => log(t),
@@ -137,20 +137,15 @@
         for (const [name, bytes] of biosCache.entries()) {
           if (writeToEmscriptenFS(name, bytes)) log(`Mounted BIOS -> /system/dc/${name}`);
         }
-        // Emscripten runtime is ready — install the libretro harness now.
-        installFlycastHarness();
+        installFlycastHarness();   // harness installs now (FS + cwrap exist)
       }
     };
 
-    /* ============================================================
-       Minimal libretro harness — calls the core's entrypoints
-       (retro_init / retro_load_game / retro_run), wires the
-       video / audio / input callbacks, and runs the frame loop.
-       ============================================================ */
+    /* ---- 2) the libretro harness ---- */
     function installFlycastHarness() {
       "use strict";
       const Module = window.Module;
-      if (!Module) { console.error("No Module — flycast_libretro.js not loaded yet"); return; }
+      if (!Module) { console.error("No Module"); return; }
 
       const cwrap   = Module.cwrap   || window.cwrap;
       const malloc  = Module._malloc || window._malloc;
@@ -167,37 +162,31 @@
 
       const logh = (m) => log("[flycast-harness] " + m);
 
-      // ---- libretro environment callback ----
-      function environment(cmd /*, data*/) {
+      function environment(cmd) {
         switch (cmd) {
-          case 10: // RETRO_ENVIRONMENT_SET_PIXEL_FORMAT
-          case 3:  // RETRO_ENVIRONMENT_SET_ROTATION
-            return true;
-          default:
-            return false;
+          case 10: case 3: return true;
+          default: return false;
         }
       }
 
-      // ---- video callback: copy the frame to the canvas ----
       const canvas = document.getElementById("canvas");
       const ctx = canvas ? canvas.getContext("2d") : null;
 
-      function video_refresh(data, width, height, pitch) {
+      function video_refresh(data, width, height) {
         if (!ctx || !data) return;
         try {
           if (canvas.width !== width || canvas.height !== height) {
-            canvas.width = width;
-            canvas.height = height;
+            canvas.width = width; canvas.height = height;
           }
           const src = HEAPU8.subarray(data, data + width * height * 4);
-          const img = new ImageData(new Uint8ClampedArray(src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength)), width, height);
+          const img = new ImageData(
+            new Uint8ClampedArray(src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength)),
+            width, height
+          );
           ctx.putImageData(img, 0, 0);
-        } catch (e) {
-          // first frames may not have a full buffer yet
-        }
+        } catch (e) {}
       }
 
-      // ---- audio callback: push samples to a WebAudio ring ----
       const audioCtx = (window.AudioContext || window.webkitAudioContext)
         ? new (window.AudioContext || window.webkitAudioContext)() : null;
       let audioNode = null, audioGain = null;
@@ -216,10 +205,8 @@
           const R = ev.outputBuffer.getChannelData(1);
           for (let i = 0; i < L.length; i++) {
             if (ringAvail > 0) {
-              L[i] = ring[ringR * 2];
-              R[i] = ring[ringR * 2 + 1];
-              ringR = (ringR + 1) % RING;
-              ringAvail--;
+              L[i] = ring[ringR * 2]; R[i] = ring[ringR * 2 + 1];
+              ringR = (ringR + 1) % RING; ringAvail--;
             } else { L[i] = 0; R[i] = 0; }
           }
         };
@@ -229,10 +216,8 @@
       function audio_sample(left, right) {
         if (!audioCtx) return;
         if (audioCtx.state === "suspended") audioCtx.resume();
-        ring[ringW * 2] = left;
-        ring[ringW * 2 + 1] = right;
-        ringW = (ringW + 1) % RING;
-        ringAvail = Math.min(ringAvail + 1, RING);
+        ring[ringW * 2] = left; ring[ringW * 2 + 1] = right;
+        ringW = (ringW + 1) % RING; ringAvail = Math.min(ringAvail + 1, RING);
       }
 
       function audio_sample_batch(data, frames) {
@@ -240,15 +225,12 @@
         if (audioCtx.state === "suspended") audioCtx.resume();
         const samples = HEAPF32.subarray(data >> 2, (data >> 2) + frames * 2);
         for (let i = 0; i < frames; i++) {
-          ring[ringW * 2] = samples[i * 2];
-          ring[ringW * 2 + 1] = samples[i * 2 + 1];
-          ringW = (ringW + 1) % RING;
-          ringAvail = Math.min(ringAvail + 1, RING);
+          ring[ringW * 2] = samples[i * 2]; ring[ringW * 2 + 1] = samples[i * 2 + 1];
+          ringW = (ringW + 1) % RING; ringAvail = Math.min(ringAvail + 1, RING);
         }
         return frames;
       }
 
-      // ---- input callback: keyboard -> retro joypad bitmask ----
       const keys = new Set();
       window.addEventListener("keydown", (e) => {
         keys.add(e.code);
@@ -279,7 +261,6 @@
         return pressed ? 1 : 0;
       }
 
-      // ---- wrap libretro entrypoints ----
       const retro_init            = cwrap("retro_init", "void", []);
       const retro_deinit          = cwrap("retro_deinit", "void", []);
       const retro_set_environment = cwrap("retro_set_environment", "void", ["number"]);
@@ -297,7 +278,6 @@
         return;
       }
 
-      // ---- register callbacks ----
       const envFn        = addFunction(environment, "ii");
       const videoFn      = addFunction(video_refresh, "vii");
       const audioFn      = addFunction(audio_sample, "vii");
@@ -313,26 +293,23 @@
       retro_set_input_poll(inputPollFn);
       retro_set_input_state(inputStateFn);
 
-      // ---- init the core ----
       logh("retro_init()");
       retro_init();
       ensureAudio();
 
-      // ---- build a retro_game_info struct and load the ROM ----
       function loadGameFromPath(path) {
         const p = malloc(path.length + 1);
         Module.stringToUTF8(path, p, path.length + 1);
-        const info = malloc(32);           // path, data, size, meta
-        HEAP32[info >> 2]       = p;       // path
-        HEAP32[(info >> 2) + 1] = 0;       // data
-        HEAP32[(info >> 2) + 2] = 0;       // size
-        HEAP32[(info >> 2) + 3] = 0;       // meta
+        const info = malloc(32);
+        HEAP32[info >> 2]       = p;
+        HEAP32[(info >> 2) + 1] = 0;
+        HEAP32[(info >> 2) + 2] = 0;
+        HEAP32[(info >> 2) + 3] = 0;
         const ok = retro_load_game(info);
         free(info); free(p);
         return ok;
       }
 
-      // ---- frame loop (60 Hz) ----
       let running = true;
       let last = performance.now();
       function loop(now) {
@@ -343,7 +320,6 @@
         requestAnimationFrame(loop);
       }
 
-      // ---- expose boot / stop ----
       window.flycastBoot = function (romPath) {
         logh("loading " + romPath);
         const ok = loadGameFromPath(romPath);
@@ -357,16 +333,25 @@
         try { retro_unload_game(); retro_deinit(); } catch (e) {}
       };
 
-      logh("harness ready — call flycastBoot('/roms/<game>.chd') after staging a game");
+      logh("harness ready — drop a .chd to boot");
     }
 
+    /* ---- 3) load the core AFTER window.Module is set ---- */
     (async () => {
       await autoLoadBios();
       const s = document.createElement("script");
       s.src = "./flycast_libretro.js";
       s.async = true;
-      s.onload = () => log("Loaded flycast_libretro.js");
-      s.onerror = () => log("flycast_libretro.js not found in build/ (BIOS prefetch test still works).");
+      s.onload = () => {
+        log("Loaded flycast_libretro.js");
+        // The Emscripten runtime's onRuntimeInitialized runs on its own
+        // (it reads window.Module, which is already set).
+        // If it already initialized before this handler, call the harness now.
+        if (window.Module && window.Module.FS && window.Module.cwrap) {
+          installFlycastHarness();
+        }
+      };
+      s.onerror = () => log("flycast_libretro.js not found in build/");
       document.body.appendChild(s);
     })();
   </script>
