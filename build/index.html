@@ -63,8 +63,7 @@
       return buf.byteLength;
     }
 
-    function writeToEmscriptenFS(filename, bytes) {
-      const mod = window.Module;
+    function writeToEmscriptenFS(mod, filename, bytes) {
       if (!mod || !mod.FS) return false;
       try {
         mod.FS.mkdirTree("/system/dc");
@@ -111,7 +110,7 @@
           log("Harness not ready yet — wait for 'harness ready' in the log, then drop again.");
         }
       } else {
-        log("Note: Raw flycast_libretro.js has no frontend harness attached; use EmulatorJS/libretro glue to call core entrypoints.");
+        log("Core runtime not initialized yet — wait for 'runtime initialized' in the log.");
       }
     }
 
@@ -127,24 +126,13 @@
       handleGameFile(e.dataTransfer.files[0]);
     });
 
-    /* ---- 1) window.Module set BEFORE the core script is appended ---- */
-    window.Module = {
-      canvas: document.getElementById("canvas"),
-      print: (t) => log(t),
-      printErr: (t) => log(`ERR: ${t}`),
-      onRuntimeInitialized() {
-        log("Emscripten runtime initialized.");
-        for (const [name, bytes] of biosCache.entries()) {
-          if (writeToEmscriptenFS(name, bytes)) log(`Mounted BIOS -> /system/dc/${name}`);
-        }
-        installFlycastHarness();   // harness installs now (FS + cwrap exist)
-      }
-    };
+    /* ============================================================
+       Boot the EJS_Runtime factory to create the Module, then
+       install the libretro harness against it.
+       ============================================================ */
 
-    /* ---- 2) the libretro harness ---- */
-    function installFlycastHarness() {
+    function installFlycastHarness(Module) {
       "use strict";
-      const Module = window.Module;
       if (!Module) { console.error("No Module"); return; }
 
       const cwrap   = Module.cwrap   || window.cwrap;
@@ -336,23 +324,56 @@
       logh("harness ready — drop a .chd to boot");
     }
 
-    /* ---- 3) load the core AFTER window.Module is set ---- */
+    /* ---- Boot sequence ---- */
     (async () => {
       await autoLoadBios();
-      const s = document.createElement("script");
-      s.src = "./flycast_libretro.js";
-      s.async = true;
-      s.onload = () => {
-        log("Loaded flycast_libretro.js");
-        // The Emscripten runtime's onRuntimeInitialized runs on its own
-        // (it reads window.Module, which is already set).
-        // If it already initialized before this handler, call the harness now.
-        if (window.Module && window.Module.FS && window.Module.cwrap) {
-          installFlycastHarness();
-        }
-      };
-      s.onerror = () => log("flycast_libretro.js not found in build/");
-      document.body.appendChild(s);
+
+      // 1. Load flycast_libretro.js — this defines the EJS_Runtime factory.
+      await new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = "./flycast_libretro.js";
+        s.async = true;
+        s.onload = () => { log("Loaded flycast_libretro.js"); resolve(); };
+        s.onerror = () => { log("flycast_libretro.js not found in build/"); reject(new Error("core script load failed")); };
+        document.body.appendChild(s);
+      });
+
+      if (typeof window.EJS_Runtime !== "function") {
+        log("ERROR: EJS_Runtime factory not found — the core script didn't define it.");
+        return;
+      }
+
+      // 2. Call the factory with the Module config to create the runtime.
+      log("Calling EJS_Runtime({...}) to create the Module…");
+      const Module = await window.EJS_Runtime({
+        canvas: document.getElementById("canvas"),
+        print: (t) => log(t),
+        printErr: (t) => log(`ERR: ${t}`),
+        // EmulatorJS-shape callbacks the core's glue expects:
+        callbacks: {
+          setupCoreSettingFile: (path) => {
+            // no-op in this harness; core-options file isn't wired here
+          },
+        },
+        getSavExt: () => ".srm",
+        fullscreenEnter: () => {},
+        fullscreenExit: () => {},
+        parent: window,
+        onRuntimeInitialized() {
+          log("Emscripten runtime initialized.");
+        },
+      });
+
+      window.Module = Module;
+      log("Module created.");
+
+      // 3. Mount the BIOS into the FS.
+      for (const [name, bytes] of biosCache.entries()) {
+        if (writeToEmscriptenFS(Module, name, bytes)) log(`Mounted BIOS -> /system/dc/${name}`);
+      }
+
+      // 4. Install the libretro harness against the Module.
+      installFlycastHarness(Module);
     })();
   </script>
 </body>
